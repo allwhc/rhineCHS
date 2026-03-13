@@ -1,0 +1,1450 @@
+// ============================================================
+//  SenseFlow RS485 Master
+//  Version      : 12.0.0
+//  Firmware Code: SF-MASTER-2026-12
+//
+//  ── Device classes ───────────────────────────────────────
+//  0x01  Valve controller
+//        valveState: 0=RECOVERY  1=OPENING  2=OPEN
+//                    3=CLOSING   4=CLOSED   5=FAULT  6=LS_ERROR
+//        commands:   0x20=VALVE_OPEN   0x21=VALVE_CLOSE
+//
+//  0x02  Sensor only  (no control)
+//
+//  0x03  Motor / pump controller
+//        motorState: 0=STOPPED   1=STARTING  2=RUNNING
+//                    3=STOPPING  4=FAULT     5=OVERLOAD
+//        commands:   0x22=MOTOR_ON   0x23=MOTOR_OFF
+//
+//  ── Sensor types (any class) ─────────────────────────────
+//  0x00  None
+//  0x01  DIP        → level bar + sensor dots
+//  0x02  Ultrasonic → single level %
+//
+//  ── Card rendering (3 independent sections) ──────────────
+//  1. State    → class decides (valve / motor / none)
+//  2. Sensor   → sensorType decides (DIP / US / none)
+//  3. Buttons  → class decides (OPEN+CLOSE / ON+OFF / none)
+//     Buttons visible only in manual mode
+//     Greyed out while busBusy
+//
+//  ── UI pages ─────────────────────────────────────────────
+//  /           Dashboard  — monitored devices, auto-refresh
+//  /scan       Scan page  — discover + add devices
+//  /rename     /rename?id=X — rename a device
+//  /cmd        All state-changing actions:
+//                id=X & action=open / close / on / off
+//                id=X & action=manual_on / manual_off
+//                id=X & action=remove
+//
+//  ── Scan flow (non-blocking) ─────────────────────────────
+//  User taps Scan Now  →  /scan?run=1
+//    endpoint sets scanRequested=true, returns immediately
+//    with "Scanning..." page (auto-refresh 2s)
+//  loop() detects scanRequested → runs scan → sets scanDone
+//  Next /scan refresh sees scanDone → renders results
+//  [+ Add] taps /cmd?action=add → addDevice() → back to /scan
+//
+//  ── Bus busy / collision prevention ─────────────────────
+//  busBusy = true  while controlCommand() is running
+//  Poll cycle skips while busBusy
+//  /cmd returns immediately (no action) if busBusy
+//  UI shows grey buttons + "Executing…" while busBusy
+//  Safety: force-clears after BUSY_TIMEOUT_MS
+//
+//  ── Poll rates ───────────────────────────────────────────
+//  Online  → every 5s
+//  Offline → every 30s
+//  3 consecutive fails → mark offline, auto-recover on reply
+//
+//  ── Manual mode ──────────────────────────────────────────
+//  Pauses auto-poll for that device
+//  Control buttons appear
+//  Auto-returns to auto after 5 min inactivity
+//
+//  ── No persistence ───────────────────────────────────────
+//  All state is RAM. Reboot = fresh start.
+//  Re-add devices via scan page or Serial.
+//
+//  ── mvsOTA ───────────────────────────────────────────────
+//  Port     : 8089 (default)
+//  Device   : SenseFlow-Master
+//  Version  : 11.0.0
+//  Code     : SF-MASTER-2026-11
+//  firmwareCode is metadata only — no auth gate in library
+//  AP password is the effective security barrier
+//
+//  ── Serial commands ──────────────────────────────────────
+//  scan              Scan bus IDs 1-50
+//  add <id>          Add to monitor list
+//  remove <id>       Remove from monitor list
+//  name <id> <n>     Rename (max 15 chars)
+//  list              Show all monitored devices
+//  open <id>         VALVE_OPEN
+//  close <id>        VALVE_CLOSE
+//  on <id>           MOTOR_ON
+//  off <id>          MOTOR_OFF
+//  status <id>       Force immediate poll
+//  help
+//
+//  ── RS485 Protocol ───────────────────────────────────────
+//  Master→Slave: [0xAA][ID][CMD][LEN][PAYLOAD…][XOR]
+//  Slave→Master: [0xBB][ID][CMD][LEN][PAYLOAD…][XOR]
+//  XOR = id ^ cmd ^ len ^ payload[0..n]
+//
+//  0x01 PING        → 0x02 PONG        4B capability
+//  0x10 GET_STATUS  → 0x11 STATUS_RESP 4B status
+//  0x20 VALVE_OPEN  → 0x30 ACK  1B
+//  0x21 VALVE_CLOSE → 0x30 ACK  1B
+//  0x22 MOTOR_ON    → 0x30 ACK  1B
+//  0x23 MOTOR_OFF   → 0x30 ACK  1B
+//
+//  ACK: 0x00=executing  0x01=already  0x02=fault
+//       0x03=ls_error   0x04=recovery
+//
+//  PONG payload (4B):
+//    [deviceClass][sensorType][sensorCount][featureFlags]
+//
+//  STATUS_RESP payload (4B):
+//    [stateVal][sensorBits][confirmedPct][flags]
+//    flags: bit0=sensorError  bit1=faultRetrying
+//           bit2=relayFwd     bit3=relayRev
+//
+//  ── Firebase (next phase) ────────────────────────────────
+//  DeviceStatus struct is Firebase-ready.
+//  Add pushToFirebase(d) in updateDevice() after ok.
+//
+//  ── WhatsApp (next phase) ────────────────────────────────
+//  Check stateVal == FAULT in updateDevice() after ok.
+//  Add per-device cooldown timer.
+//
+//  WIRING:
+//    ESP32 GPIO16 (UART2 RX) ←── RS485 Module TXD
+//    ESP32 GPIO17 (UART2 TX) ──→ RS485 Module RXD
+//    3.3V / GND ──→ RS485 Module VCC / GND
+//    Bus: A↔A  B↔B  GND↔GND  daisy-chain all nodes
+//
+//  Serial monitor: 115200 baud
+// ============================================================
+
+#include <WiFi.h>
+#include <mvsconnect.h>
+#include <mvsota_esp32.h>
+#include <HardwareSerial.h>
+
+// ── Identity ──────────────────────────────────────────────────
+#define DEVICE_NAME      "SenseFlow-Master"
+#define FIRMWARE_VERSION "12.0.0"
+#define FIRMWARE_CODE    "SF-MASTER-2026-12"
+#define AP_SSID          "SenseFlow-Master_mvstech"
+#define AP_PASSWORD      "mvstech9867"
+#define MVS_PORT         7689
+
+// ── RS485 ─────────────────────────────────────────────────────
+#define RS485_RX         16
+#define RS485_TX         17
+#define RS485_BAUD       9600
+
+// ── Bus scan ──────────────────────────────────────────────────
+#define SCAN_MIN         1
+#define SCAN_MAX         50
+
+// ── Monitor list ──────────────────────────────────────────────
+#define MAX_DEVICES      20
+
+// ── Timing ────────────────────────────────────────────────────
+#define POLL_ONLINE_MS      5000UL
+#define POLL_OFFLINE_MS     30000UL
+#define OFFLINE_FAIL_LIMIT  3
+#define MANUAL_TIMEOUT_MS   (5UL * 60UL * 1000UL)
+#define BUSY_TIMEOUT_MS     10000UL
+#define RS485_TIMEOUT_MS    300UL
+#define SCAN_TIMEOUT_MS     200UL
+#define MAX_RETRIES         3
+
+// ── Protocol ──────────────────────────────────────────────────
+#define MHDR   0xAA
+#define SHDR   0xBB
+
+#define CMD_PING         0x01
+#define CMD_GET_STATUS   0x10
+#define CMD_VALVE_OPEN   0x20
+#define CMD_VALVE_CLOSE  0x21
+#define CMD_MOTOR_ON     0x22
+#define CMD_MOTOR_OFF    0x23
+#define CMD_SET_MIN_LEVEL  0x40
+#define CMD_SET_MAX_LEVEL  0x41
+#define CMD_SET_AUTO_MODE  0x42
+#define CMD_GET_CONFIG     0x43
+
+#define RESP_PONG        0x02
+#define RESP_STATUS      0x11
+#define RESP_ACK         0x30
+#define RESP_CONFIG      0x44
+
+#define ACK_EXECUTING    0x00
+#define ACK_ALREADY      0x01
+#define ACK_FAULT        0x02
+#define ACK_LS_ERROR     0x03
+#define ACK_RECOVERY     0x04
+
+// ── Device classes ────────────────────────────────────────────
+#define CLS_VALVE        0x01
+#define CLS_SENSOR       0x02
+#define CLS_MOTOR        0x03
+
+// ── Sensor types ──────────────────────────────────────────────
+#define SNSR_NONE        0x00
+#define SNSR_DIP         0x01
+#define SNSR_US          0x02
+
+// ── Valve states ──────────────────────────────────────────────
+#define VS_COUNT 7
+const char* VS_NAME[]  = { "RECOVERY","OPENING","OPEN","CLOSING","CLOSED","FAULT","LS_ERROR" };
+const char* VS_COLOR[] = { "#2980b9","#2980b9","#27ae60","#e67e22","#c0392b","#922b21","#8e44ad" };
+
+// ── Motor states ──────────────────────────────────────────────
+#define MS_COUNT 6
+const char* MS_NAME[]  = { "STOPPED","STARTING","RUNNING","STOPPING","FAULT","OVERLOAD" };
+const char* MS_COLOR[] = { "#7f8c8d","#2980b9","#27ae60","#e67e22","#922b21","#c0392b" };
+
+// ── Structs ───────────────────────────────────────────────────
+struct DeviceCap {
+  uint8_t cls;       // CLS_VALVE / CLS_SENSOR / CLS_MOTOR
+  uint8_t snsrType;  // SNSR_NONE / SNSR_DIP / SNSR_US
+  uint8_t snsrCount;
+  uint8_t flags;
+};
+
+struct DeviceStatus {       // Firebase-ready
+  uint8_t stateVal;         // valve or motor state index
+  uint8_t snsrBits;         // DIP: bit per sensor (wet=1)
+  uint8_t confirmedPct;     // 0-100
+  uint8_t flags;            // bit0=snsrError bit1=faultRetry
+};                          // bit2=relayFwd  bit3=relayRev
+                            // bit4=autoMode (valve only)
+
+struct DeviceConfig {
+  uint8_t minPct;    // open valve when level <= this (0/25/50/75/100)
+  uint8_t maxPct;    // close valve when level >= this (0/25/50/75/100)
+  bool    autoMode;  // true = auto, false = manual
+};
+
+struct Device {
+  uint8_t       id;
+  char          name[16];
+  bool          active;
+  bool          online;
+  bool          capKnown;
+  bool          configKnown;
+  DeviceCap     cap;
+  DeviceStatus  status;
+  DeviceConfig  config;
+  unsigned long lastSeenMs;
+  int           failCount;
+  unsigned long lastPollMs;
+  bool          manualMode;
+  unsigned long manualStartMs;
+  unsigned long totalOk;
+  unsigned long totalFail;
+};
+
+struct ScanResult {
+  uint8_t   id;
+  bool      valid;
+  DeviceCap cap;
+};
+
+// ── Globals ───────────────────────────────────────────────────
+MvsConnect     mvs(DEVICE_NAME, FIRMWARE_VERSION, MVS_PORT);
+MvsOTA         mvsota;
+HardwareSerial rs485(2);
+
+Device     devs[MAX_DEVICES];
+int        devCount  = 0;
+int        pollIdx   = 0;
+String     inputBuf  = "";
+
+ScanResult scanRes[SCAN_MAX];
+int        scanCount     = 0;
+bool       scanDone      = false;
+bool       scanning      = false;
+bool       scanRequested = false;
+
+bool          busBusy     = false;
+uint8_t       busyId      = 0;
+String        busyLabel   = "";
+unsigned long busyStartMs = 0;
+
+// ============================================================
+//  UTILITY
+// ============================================================
+int findDev(uint8_t id) {
+  for (int i = 0; i < MAX_DEVICES; i++)
+    if (devs[i].active && devs[i].id == id) return i;
+  return -1;
+}
+
+int freeSlot() {
+  for (int i = 0; i < MAX_DEVICES; i++)
+    if (!devs[i].active) return i;
+  return -1;
+}
+
+int onlineCount() {
+  int n = 0;
+  for (int i = 0; i < MAX_DEVICES; i++)
+    if (devs[i].active && devs[i].online) n++;
+  return n;
+}
+
+const char* clsName(uint8_t c) {
+  if (c == CLS_VALVE)  return "Valve";
+  if (c == CLS_MOTOR)  return "Motor";
+  if (c == CLS_SENSOR) return "Sensor";
+  return "Unknown";
+}
+
+const char* snsrName(uint8_t t) {
+  if (t == SNSR_DIP) return "DIP";
+  if (t == SNSR_US)  return "Ultrasonic";
+  return "";
+}
+
+// ============================================================
+//  RS485 LOW LEVEL
+// ============================================================
+uint8_t xorChk(uint8_t id, uint8_t cmd, uint8_t len, uint8_t* pay) {
+  uint8_t x = id ^ cmd ^ len;
+  for (uint8_t i = 0; i < len; i++) x ^= pay[i];
+  return x;
+}
+
+void sendFrame(uint8_t id, uint8_t cmd, uint8_t* pay = nullptr, uint8_t len = 0) {
+  while (rs485.available()) rs485.read();
+  rs485.write(MHDR); rs485.write(id);
+  rs485.write(cmd);  rs485.write(len);
+  if (len && pay) rs485.write(pay, len);
+  rs485.write(xorChk(id, cmd, len, pay));
+  rs485.flush();
+  delay(5);
+}
+
+bool readResp(uint8_t expId, uint8_t& rCmd,
+              uint8_t* pay, uint8_t& payLen, unsigned long tms) {
+  unsigned long t = millis();
+  while (rs485.available() < 5)
+    if (millis() - t > tms) return false;
+
+  if (rs485.read() != SHDR) {
+    while (rs485.available()) rs485.read(); return false;
+  }
+  t = millis();
+  while (rs485.available() < 3)
+    if (millis() - t > 20) { while (rs485.available()) rs485.read(); return false; }
+
+  uint8_t rxId  = rs485.read();
+  rCmd          = rs485.read();
+  uint8_t rxLen = rs485.read();
+  if (rxId != expId || rxLen > 8) {
+    while (rs485.available()) rs485.read(); return false;
+  }
+  t = millis();
+  while ((uint8_t)rs485.available() < rxLen + 1)
+    if (millis() - t > 30) { while (rs485.available()) rs485.read(); return false; }
+
+  uint8_t buf[8] = {0};
+  for (uint8_t i = 0; i < rxLen; i++) buf[i] = rs485.read();
+  uint8_t chk = rs485.read();
+  while (rs485.available()) rs485.read();
+  if (chk != xorChk(rxId, rCmd, rxLen, buf)) return false;
+  payLen = rxLen;
+  memcpy(pay, buf, rxLen);
+  return true;
+}
+
+bool sendRetry(uint8_t id, uint8_t cmd,
+               uint8_t* txP, uint8_t txL,
+               uint8_t& rCmd, uint8_t* rxP, uint8_t& rxL,
+               unsigned long tms = RS485_TIMEOUT_MS) {
+  for (int i = 1; i <= MAX_RETRIES; i++) {
+    sendFrame(id, cmd, txP, txL);
+    if (readResp(id, rCmd, rxP, rxL, tms)) return true;
+    if (i < MAX_RETRIES) delay(50);
+  }
+  return false;
+}
+
+// ── PING ──────────────────────────────────────────────────────
+bool pingDev(uint8_t id, DeviceCap& cap) {
+  uint8_t rc = 0, rp[8] = {0}, rl = 0;
+  if (!sendRetry(id, CMD_PING, nullptr, 0, rc, rp, rl, SCAN_TIMEOUT_MS)) return false;
+  if (rc != RESP_PONG || rl < 4) return false;
+  cap.cls = rp[0]; cap.snsrType = rp[1];
+  cap.snsrCount = rp[2]; cap.flags = rp[3];
+  return true;
+}
+
+// ── GET STATUS ────────────────────────────────────────────────
+bool getStatus(uint8_t id, DeviceStatus& s) {
+  uint8_t rc = 0, rp[8] = {0}, rl = 0;
+  if (!sendRetry(id, CMD_GET_STATUS, nullptr, 0, rc, rp, rl)) return false;
+  if (rc != RESP_STATUS || rl < 4) return false;
+  s.stateVal = rp[0]; s.snsrBits = rp[1];
+  s.confirmedPct = rp[2]; s.flags = rp[3];
+  return true;
+}
+
+// -- CONTROL CMD -----------------------------------------------
+uint8_t sendCtrl(uint8_t id, uint8_t cmd) {
+  uint8_t rc = 0, rp[8] = {0}, rl = 0;
+  if (!sendRetry(id, cmd, nullptr, 0, rc, rp, rl)) return 0xFF;
+  if (rc != RESP_ACK || rl < 1) return 0xFF;
+  return rp[0];
+}
+
+// -- GET CONFIG ------------------------------------------------
+bool getConfig(uint8_t id, DeviceConfig& cfg) {
+  uint8_t rc = 0, rp[8] = {0}, rl = 0;
+  if (!sendRetry(id, CMD_GET_CONFIG, nullptr, 0, rc, rp, rl)) return false;
+  if (rc != RESP_CONFIG || rl < 3) return false;
+  cfg.minPct   = rp[0];
+  cfg.maxPct   = rp[1];
+  cfg.autoMode = (rp[2] != 0);
+  return true;
+}
+
+// -- SET CONFIG (1-byte payload commands) ----------------------
+// Returns ACK byte (0x00=ok, 0xFF=no response, other=rejected)
+uint8_t setConfig(uint8_t id, uint8_t cmd, uint8_t val) {
+  uint8_t rc = 0, rp[8] = {0}, rl = 0;
+  uint8_t pay[1] = { val };
+  if (!sendRetry(id, cmd, pay, 1, rc, rp, rl)) return 0xFF;
+  if (rc != RESP_ACK || rl < 1) return 0xFF;
+  return rp[0];
+}
+
+// ============================================================
+//  UPDATE DEVICE  (poll core)
+//  ── Firebase next phase: pushToFirebase(d) after ok ──────
+//  ── WhatsApp next phase: check FAULT with cooldown ───────
+// ============================================================
+void updateDevice(Device& d) {
+  d.lastPollMs = millis();
+
+  if (!d.capKnown) {
+    if (pingDev(d.id, d.cap)) {
+      d.capKnown = true;
+      Serial.printf("[CAP] %s  cls:%s snsr:%s(%d)\n",
+        d.name, clsName(d.cap.cls),
+        snsrName(d.cap.snsrType), d.cap.snsrCount);
+    }
+  }
+
+  if (getStatus(d.id, d.status)) {
+    if (!d.online) Serial.printf("[ONLINE]  %s\n", d.name);
+    d.online     = true;
+    d.failCount  = 0;
+    d.lastSeenMs = millis();
+    d.totalOk++;
+    // pushToFirebase(d);  ← next phase
+  } else {
+    d.failCount++;
+    d.totalFail++;
+    if (d.failCount >= OFFLINE_FAIL_LIMIT && d.online) {
+      d.online = false;
+      Serial.printf("[OFFLINE] %s\n", d.name);
+    }
+  }
+}
+
+// ============================================================
+//  POLL CYCLE  — non-blocking, one device per loop tick
+// ============================================================
+void runPoll() {
+  // Safety: force-clear stuck busy
+  if (busBusy && millis() - busyStartMs > BUSY_TIMEOUT_MS) {
+    busBusy = false;
+    Serial.println(F("[BUS] busy timeout cleared"));
+  }
+
+  if (devCount == 0 || scanning || busBusy) return;
+
+  unsigned long now = millis();
+  for (int i = 0; i < devCount; i++) {
+    int idx = (pollIdx + i) % devCount;
+    Device& d = devs[idx];
+    if (!d.active) continue;
+
+    // Manual mode: keep alive, check timeout
+    if (d.manualMode) {
+      if (now - d.manualStartMs >= MANUAL_TIMEOUT_MS) {
+        d.manualMode = false;
+        Serial.printf("[AUTO] manual timeout: %s\n", d.name);
+      }
+      continue;
+    }
+
+    unsigned long iv = d.online ? POLL_ONLINE_MS : POLL_OFFLINE_MS;
+    if (now - d.lastPollMs >= iv) {
+      updateDevice(d);
+      pollIdx = (idx + 1) % devCount;
+      return;  // one device per tick
+    }
+  }
+}
+
+// ============================================================
+//  ADD / REMOVE / RENAME
+// ============================================================
+bool addDevice(uint8_t id) {
+  if (findDev(id) >= 0) {
+    Serial.printf("  Already monitoring %d\n", id); return false;
+  }
+  int slot = freeSlot();
+  if (slot < 0) { Serial.println(F("  List full (max 20)")); return false; }
+
+  Device& d = devs[slot];
+  memset(&d, 0, sizeof(d));
+  d.id = id; d.active = true;
+  snprintf(d.name, sizeof(d.name), "Tank-%d", id);
+
+  // Reuse cap from scan if available
+  for (int i = 0; i < scanCount; i++) {
+    if (scanRes[i].valid && scanRes[i].id == id) {
+      d.cap = scanRes[i].cap; d.capKnown = true; break;
+    }
+  }
+  if (!d.capKnown && pingDev(id, d.cap)) d.capKnown = true;
+
+  // Fetch config for valve devices
+  if (d.capKnown && d.cap.cls == CLS_VALVE) {
+    if (getConfig(id, d.config)) {
+      d.configKnown = true;
+    }
+  }
+  devCount++;
+
+  Serial.printf("  Added: %s", d.name);
+  if (d.capKnown)
+    Serial.printf("  %s  %s(%d)", clsName(d.cap.cls),
+                  snsrName(d.cap.snsrType), d.cap.snsrCount);
+  else Serial.print(F("  (no response - will retry)"));
+  Serial.println();
+  return true;
+}
+
+void removeDevice(uint8_t id) {
+  int idx = findDev(id);
+  if (idx < 0) { Serial.println(F("  Not found")); return; }
+  Serial.printf("  Removed: %s\n", devs[idx].name);
+  devs[idx].active = false;
+  if (--devCount < 0) devCount = 0;
+}
+
+void renameDevice(uint8_t id, const char* nm) {
+  int idx = findDev(id);
+  if (idx < 0) { Serial.println(F("  Not found")); return; }
+  strncpy(devs[idx].name, nm, 15);
+  devs[idx].name[15] = '\0';
+  Serial.printf("  Renamed: %s\n", devs[idx].name);
+}
+
+// ============================================================
+//  SET CONFIG COMMAND  — sends SET, re-fetches to confirm
+// ============================================================
+void ctrlSetConfig(uint8_t id, uint8_t cmd, uint8_t val, const char* label) {
+  int idx = findDev(id);
+  if (idx < 0) { Serial.printf("  ID %d not in list\n", id); return; }
+  Device& d = devs[idx];
+
+  Serial.printf("  %s = %d -> %s\n", label, val, d.name);
+
+  busBusy     = true;
+  busyId      = id;
+  busyLabel   = String(label);
+  busyStartMs = millis();
+
+  uint8_t r = setConfig(id, cmd, val);
+  if (r == 0x00) {
+    Serial.println(F("  ok - re-fetching config"));
+    if (getConfig(id, d.config)) {
+      d.configKnown = true;
+      Serial.printf("  confirmed: min=%d%% max=%d%% auto=%s\n",
+        d.config.minPct, d.config.maxPct, d.config.autoMode ? "ON" : "OFF");
+    } else {
+      Serial.println(F("  getConfig failed after set"));
+    }
+  } else if (r == 0xFF) {
+    Serial.println(F("  no response"));
+  } else {
+    Serial.printf("  rejected 0x%02X\n", r);
+  }
+
+  busBusy = false;
+}
+
+// ============================================================
+//  CONTROL COMMAND
+// ============================================================
+void ctrlCmd(uint8_t id, uint8_t cmd) {
+  int idx = findDev(id);
+  if (idx < 0) { Serial.printf("  ID %d not in list\n", id); return; }
+  Device& d = devs[idx];
+
+  const char* lbl =
+    cmd == CMD_VALVE_OPEN  ? "VALVE_OPEN"  :
+    cmd == CMD_VALVE_CLOSE ? "VALVE_CLOSE" :
+    cmd == CMD_MOTOR_ON    ? "MOTOR_ON"    :
+    cmd == CMD_MOTOR_OFF   ? "MOTOR_OFF"   : "CMD";
+
+  Serial.printf("  %s → %s\n", lbl, d.name);
+
+  busBusy     = true;
+  busyId      = id;
+  busyLabel   = String(lbl);
+  busyStartMs = millis();
+
+  uint8_t r = sendCtrl(id, cmd);
+  switch (r) {
+    case ACK_EXECUTING: Serial.println(F("  executing"));              break;
+    case ACK_ALREADY:   Serial.println(F("  already in that state"));  break;
+    case ACK_FAULT:     Serial.println(F("  rejected - FAULT"));       break;
+    case ACK_LS_ERROR:  Serial.println(F("  rejected - LS_ERROR"));    break;
+    case ACK_RECOVERY:  Serial.println(F("  rejected - RECOVERY"));    break;
+    case 0xFF:          Serial.println(F("  no response"));            break;
+    default: Serial.printf("  unknown 0x%02X\n", r);
+  }
+
+  if (r == ACK_EXECUTING) { delay(400); updateDevice(d); }
+  busBusy = false;
+}
+
+// ============================================================
+//  SCAN BUS  — called from loop() when scanRequested
+// ============================================================
+void runScan() {
+  scanning     = true;
+  scanCount    = 0;
+  scanDone     = false;
+  for (int i = 0; i < SCAN_MAX; i++) scanRes[i].valid = false;
+
+  Serial.println(F("\n Scanning IDs 1-50..."));
+  for (uint8_t id = SCAN_MIN; id <= SCAN_MAX; id++) {
+    DeviceCap cap;
+    if (pingDev(id, cap)) {
+      scanRes[scanCount] = { id, true, cap };
+      scanCount++;
+      Serial.printf("  [%2d] %s %s(%d)%s\n",
+        id, clsName(cap.cls), snsrName(cap.snsrType), cap.snsrCount,
+        findDev(id) >= 0 ? " [monitoring]" : "");
+    }
+  }
+  Serial.printf("  Found %d device(s)\n", scanCount);
+  scanDone     = true;
+  scanning     = false;
+  scanRequested = false;
+}
+
+// ============================================================
+//  SERIAL COMMANDS
+// ============================================================
+void serialList() {
+  if (!devCount) { Serial.println(F("  None. Use: add <id>")); return; }
+  for (int i = 0; i < MAX_DEVICES; i++) {
+    Device& d = devs[i];
+    if (!d.active) continue;
+    Serial.printf("  [%2d] %-15s %s", d.id, d.name,
+                  d.online ? "ONLINE" : "OFFLINE");
+    if (d.manualMode) Serial.print(F(" [MANUAL]"));
+    if (d.online && d.capKnown) {
+      uint8_t sv = d.status.stateVal;
+      if (d.cap.cls == CLS_VALVE)
+        Serial.printf("  %s", sv < VS_COUNT ? VS_NAME[sv] : "?");
+      if (d.cap.cls == CLS_MOTOR)
+        Serial.printf("  %s", sv < MS_COUNT ? MS_NAME[sv] : "?");
+      if (d.cap.snsrCount)
+        Serial.printf("  %d%%", d.status.confirmedPct);
+    }
+    Serial.println();
+  }
+}
+
+void processSerial(String& cmd) {
+  cmd.trim();
+  if (!cmd.length()) return;
+  Serial.printf("\n> %s\n", cmd.c_str());
+
+  if (cmd == "scan") { scanRequested = true; Serial.println(F("  Scan started...")); return; }
+  if (cmd == "list") { serialList(); return; }
+  if (cmd == "help") {
+    Serial.println(F("  scan / add <id> / remove <id> / name <id> <n>"));
+    Serial.println(F("  list / open <id> / close <id> / on <id> / off <id>"));
+    Serial.println(F("  status <id> / config <id>"));
+    Serial.println(F("  auto <id> on/off  |  min <id> <pct>  |  max <id> <pct>"));
+    Serial.println(F("  help"));
+    return;
+  }
+
+  int sp = cmd.indexOf(' ');
+  if (sp < 0) { Serial.println(F("  Unknown. Type 'help'")); return; }
+  String verb = cmd.substring(0, sp);
+  String rest = cmd.substring(sp + 1); rest.trim();
+  uint8_t id  = (uint8_t)rest.toInt();
+
+  if (verb == "add")    { addDevice(id);             return; }
+  if (verb == "remove") { removeDevice(id);           return; }
+  if (verb == "open")   { ctrlCmd(id, CMD_VALVE_OPEN);  return; }
+  if (verb == "close")  { ctrlCmd(id, CMD_VALVE_CLOSE); return; }
+  if (verb == "on")     { ctrlCmd(id, CMD_MOTOR_ON);    return; }
+  if (verb == "off")    { ctrlCmd(id, CMD_MOTOR_OFF);   return; }
+
+  // -- Config commands (valve only) --------------------------
+  if (verb == "auto") {
+    // auto <id> on/off
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { Serial.println(F("  Usage: auto <id> on/off")); return; }
+    String sub = rest.substring(sp2 + 1); sub.trim();
+    uint8_t val = (sub == "on" || sub == "1") ? 1 : 0;
+    ctrlSetConfig(id, CMD_SET_AUTO_MODE, val, "AUTO_MODE");
+    return;
+  }
+  if (verb == "min") {
+    // min <id> <pct>   pct must be 0/25/50/75/100
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { Serial.println(F("  Usage: min <id> <0/25/50/75/100>")); return; }
+    uint8_t pct = (uint8_t)rest.substring(sp2 + 1).toInt();
+    ctrlSetConfig(id, CMD_SET_MIN_LEVEL, pct, "MIN_LEVEL");
+    return;
+  }
+  if (verb == "max") {
+    // max <id> <pct>
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { Serial.println(F("  Usage: max <id> <0/25/50/75/100>")); return; }
+    uint8_t pct = (uint8_t)rest.substring(sp2 + 1).toInt();
+    ctrlSetConfig(id, CMD_SET_MAX_LEVEL, pct, "MAX_LEVEL");
+    return;
+  }
+  if (verb == "config") {
+    // config <id>  — fetch and print current config
+    int idx = findDev(id);
+    if (idx < 0) { Serial.println(F("  Not found")); return; }
+    Device& d = devs[idx];
+    if (getConfig(id, d.config)) {
+      d.configKnown = true;
+      Serial.printf("  %s config: min=%d%% max=%d%% auto=%s\n",
+        d.name, d.config.minPct, d.config.maxPct, d.config.autoMode ? "ON" : "OFF");
+    } else {
+      Serial.println(F("  getConfig failed"));
+    }
+    return;
+  }
+
+  if (verb == "status") {
+    int idx = findDev(id);
+    if (idx < 0) { Serial.println(F("  Not found")); return; }
+    updateDevice(devs[idx]);
+    Device& d = devs[idx];
+    Serial.print(d.online ? F("  online") : F("  offline"));
+    if (d.online && d.capKnown) {
+      uint8_t sv = d.status.stateVal;
+      if (d.cap.cls == CLS_VALVE) Serial.printf("  %s", sv < VS_COUNT ? VS_NAME[sv] : "?");
+      if (d.cap.cls == CLS_MOTOR) Serial.printf("  %s", sv < MS_COUNT ? MS_NAME[sv] : "?");
+      if (d.cap.snsrCount) Serial.printf("  %d%%", d.status.confirmedPct);
+    }
+    Serial.println(); return;
+  }
+
+  if (verb == "name") {
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { Serial.println(F("  Usage: name <id> <n>")); return; }
+    renameDevice((uint8_t)rest.substring(0, sp2).toInt(),
+                 rest.substring(sp2 + 1).c_str());
+    return;
+  }
+
+  Serial.println(F("  Unknown. Type 'help'"));
+}
+
+// ============================================================
+//  UI — shared CSS
+// ============================================================
+String css() {
+  return R"(
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#eef1f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1a252f}
+.wrap{max-width:420px;margin:0 auto;padding:12px}
+/* header */
+.hdr{background:linear-gradient(135deg,#1a252f,#2c3e50);color:#fff;
+     border-radius:14px;padding:14px 16px;margin-bottom:12px;
+     box-shadow:0 4px 15px rgba(0,0,0,.2)}
+.hdr-row{display:flex;justify-content:space-between;align-items:center}
+.hdr-title{font-size:16px;font-weight:700;letter-spacing:.3px}
+.hdr-sub{font-size:12px;opacity:.65;margin-top:3px}
+.hdr-badge{font-size:11px;background:rgba(255,255,255,.15);
+           border-radius:20px;padding:3px 10px}
+/* nav */
+.nav{display:flex;gap:8px;margin-bottom:12px}
+.nav a{flex:1;text-align:center;padding:10px;border-radius:10px;
+       text-decoration:none;font-size:13px;font-weight:600;
+       transition:opacity .15s}
+.nav-on{background:#1a252f;color:#fff}
+.nav-off{background:#fff;color:#1a252f;border:1.5px solid #d5d9e0}
+/* card */
+.card{background:#fff;border-radius:14px;padding:16px;
+      margin-bottom:10px;box-shadow:0 2px 10px rgba(0,0,0,.07)}
+.card-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px}
+.card-name{font-size:14px;font-weight:700}
+.card-name a{color:#1a252f;text-decoration:none;border-bottom:1px dashed #bbb}
+.card-meta{font-size:10px;color:#95a5a6;margin-top:2px}
+.status-col{text-align:right}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:middle}
+.status-txt{font-size:11px;vertical-align:middle}
+.badge{display:inline-block;font-size:9px;padding:2px 7px;
+       border-radius:10px;margin-top:4px;font-weight:600}
+/* state display */
+.state-val{font-size:26px;font-weight:800;text-align:center;
+           letter-spacing:.5px;margin:4px 0 2px;line-height:1.1}
+.state-sub{text-align:center;font-size:11px;color:#e67e22;margin-bottom:6px}
+/* sensor */
+.bar-wrap{margin:8px 0 3px}
+.bar-bg{background:#e8ecef;border-radius:6px;height:13px;overflow:hidden}
+.bar-fg{height:13px;border-radius:6px;transition:width .4s}
+.bar-pct{text-align:right;font-size:11px;font-weight:700;margin-top:2px}
+.dots-row{display:flex;justify-content:space-between;margin-top:6px;padding:0 2px}
+.sdot{text-align:center;flex:1}
+.sdot-c{width:13px;height:13px;border-radius:50%;margin:0 auto 2px}
+.sdot-l{font-size:9px;color:#aaa}
+.us-big{text-align:center;padding:4px 0}
+.us-num{font-size:30px;font-weight:800;color:#2980b9}
+.us-lbl{font-size:11px;color:#aaa;margin-top:1px}
+/* alerts */
+.err-bar{margin-top:8px;padding:6px 10px;background:#fef9f0;
+         border-radius:8px;border-left:3px solid #e67e22;font-size:11px}
+.executing-bar{margin-top:6px;padding:6px 10px;background:#fef9f0;
+               border-radius:8px;border-left:3px solid #f39c12;
+               font-size:11px;color:#d35400;font-weight:600}
+/* buttons */
+.btns{display:flex;gap:8px;margin-top:10px}
+.btn{flex:1;padding:11px 8px;border-radius:10px;text-align:center;
+     font-size:13px;font-weight:700;text-decoration:none;display:block;
+     letter-spacing:.2px}
+.btn-open{background:#27ae60;color:#fff}
+.btn-close{background:#e74c3c;color:#fff}
+.btn-on{background:#27ae60;color:#fff}
+.btn-off{background:#95a5a6;color:#fff}
+.btn-busy{background:#d5d9e0;color:#aaa;cursor:not-allowed}
+.btn-wide{display:block;width:100%;padding:10px;border-radius:10px;
+          text-align:center;font-size:12px;font-weight:700;
+          text-decoration:none;margin-top:8px;border:none;cursor:pointer}
+.btn-manual{background:#e67e22;color:#fff}
+.btn-auto{background:#ecf0f1;color:#7f8c8d}
+.btn-remove{background:#fdf0f0;color:#c0392b;border:1.5px solid #f5c6c6 !important}
+.btn-scan{background:linear-gradient(135deg,#1a252f,#2c3e50);color:#fff}
+/* offline */
+.offline-card{opacity:.7}
+.offline-txt{color:#bdc3c7;font-size:13px}
+.offline-sub{font-size:11px;color:#bdc3c7;margin-top:3px}
+/* empty */
+.empty{text-align:center;padding:36px 0;color:#bdc3c7}
+.empty-icon{font-size:36px;margin-bottom:8px}
+.empty-txt{font-size:14px;font-weight:600}
+.empty-sub{font-size:12px;margin-top:4px}
+/* scan page */
+.scan-row{display:flex;justify-content:space-between;align-items:center;
+          padding:11px 0;border-bottom:1px solid #f0f2f5}
+.scan-row:last-child{border-bottom:none}
+.scan-id{font-size:13px;font-weight:700}
+.scan-type{font-size:10px;color:#95a5a6;margin-top:2px}
+.btn-add{background:#27ae60;color:#fff;padding:7px 16px;border-radius:8px;
+         text-decoration:none;font-size:12px;font-weight:700;white-space:nowrap}
+.btn-added{background:#eafaf1;color:#27ae60;border:1.5px solid #a9dfbf;
+           padding:7px 16px;border-radius:8px;font-size:12px;font-weight:700;white-space:nowrap}
+.scan-spinner{text-align:center;padding:30px 0;color:#7f8c8d;font-size:14px}
+/* rename page */
+.rename-form{background:#fff;border-radius:14px;padding:20px;
+             box-shadow:0 2px 10px rgba(0,0,0,.07)}
+.rename-input{width:100%;padding:12px;border:1.5px solid #d5d9e0;
+              border-radius:10px;font-size:15px;outline:none;
+              font-family:inherit;margin:12px 0}
+.rename-input:focus{border-color:#2980b9}
+/* footer */
+.footer{text-align:center;font-size:10px;color:#bdc3c7;
+        margin-top:8px;padding-bottom:12px}
+</style>)";
+}
+
+// ============================================================
+//  UI — reusable fragments
+// ============================================================
+String levelBar(uint8_t pct) {
+  const char* c = pct >= 75 ? "#27ae60" : pct >= 50 ? "#f39c12" :
+                  pct >= 25 ? "#e67e22" : "#e74c3c";
+  char buf[300];
+  snprintf(buf, sizeof(buf),
+    "<div class='bar-wrap'>"
+    "<div class='bar-bg'><div class='bar-fg' style='width:%d%%;background:%s'></div></div>"
+    "<div class='bar-pct' style='color:%s'>%d%%</div>"
+    "</div>", pct, c, c, pct);
+  return String(buf);
+}
+
+String sensorDots(uint8_t bits, uint8_t cnt) {
+  String h = "<div class='dots-row'>";
+  for (uint8_t i = 0; i < cnt && i < 8; i++) {
+    bool wet = bits & (1 << i);
+    int  pct = cnt == 1 ? 100 : (int)((float)(i+1)/cnt*100);
+    h += "<div class='sdot'>"
+         "<div class='sdot-c' style='background:" + String(wet?"#27ae60":"#dde1e7") + "'></div>"
+         "<div class='sdot-l'>" + String(pct) + "%</div></div>";
+  }
+  return h + "</div>";
+}
+
+// ============================================================
+//  UI — device card
+// ============================================================
+String deviceCard(Device& d) {
+  uint8_t cls  = d.capKnown ? d.cap.cls      : 0;
+  uint8_t sTyp = d.capKnown ? d.cap.snsrType : SNSR_NONE;
+  uint8_t sCnt = d.capKnown ? d.cap.snsrCount: 0;
+  bool    isBusy = busBusy && busyId == d.id;
+
+  String h = "<div class='card" + String(!d.online ? " offline-card" : "") + "'>";
+
+  // ── Card top ──────────────────────────────────────────────
+  h += "<div class='card-top'>";
+  // Name (tappable → rename page)
+  h += "<div>"
+       "<div class='card-name'>"
+       "<a href='/rename?id=" + String(d.id) + "'>" + String(d.name) + "</a>"
+       "</div>";
+  if (d.capKnown) {
+    h += "<div class='card-meta'>ID " + String(d.id) + " &bull; " + clsName(cls);
+    if (sTyp != SNSR_NONE)
+      h += " + " + String(snsrName(sTyp)) + "(" + String(sCnt) + ")";
+    h += "</div>";
+  } else {
+    h += "<div class='card-meta'>ID " + String(d.id) + "</div>";
+  }
+  h += "</div>";
+
+  // Status column
+  h += "<div class='status-col'>"
+       "<span class='dot' style='background:" + String(d.online?"#27ae60":"#bdc3c7") + "'></span>"
+       "<span class='status-txt' style='color:" + String(d.online?"#27ae60":"#bdc3c7") + "'>"
+       + String(d.online?"online":"offline") + "</span>";
+  if (d.manualMode)
+    h += "<br><span class='badge' style='background:#e67e22;color:#fff'>MANUAL</span>";
+  h += "</div></div>";
+
+  if (!d.online) {
+    // ── Offline body ─────────────────────────────────────
+    h += "<div class='offline-txt'>Not responding</div>";
+    if (d.lastSeenMs > 0) {
+      unsigned long ago = (millis() - d.lastSeenMs) / 1000;
+      h += "<div class='offline-sub'>Last seen: ";
+      h += ago < 60 ? String(ago)+"s ago" : String(ago/60)+"m "+String(ago%60)+"s ago";
+      h += "</div>";
+    } else {
+      h += "<div class='offline-sub'>Never seen</div>";
+    }
+  } else {
+    // ── 1. STATE SECTION ─────────────────────────────────
+    if (cls == CLS_VALVE) {
+      uint8_t sv = d.status.stateVal < VS_COUNT ? d.status.stateVal : 0;
+      h += "<div class='state-val' style='color:" + String(VS_COLOR[sv]) + "'>"
+           + String(VS_NAME[sv]) + "</div>";
+      if (sv == 5)  // FAULT
+        h += "<div class='state-sub'>" +
+             String(d.status.flags & 0x02 ? "Retrying..." : "Waiting to retry") +
+             "</div>";
+    } else if (cls == CLS_MOTOR) {
+      uint8_t sv = d.status.stateVal < MS_COUNT ? d.status.stateVal : 0;
+      h += "<div class='state-val' style='color:" + String(MS_COLOR[sv]) + "'>"
+           + String(MS_NAME[sv]) + "</div>";
+      if (sv == 4 || sv == 5)
+        h += "<div class='state-sub'>Check motor / overload</div>";
+    }
+
+    // ── 2. SENSOR SECTION ────────────────────────────────
+    if (sTyp == SNSR_DIP && sCnt > 0) {
+      h += levelBar(d.status.confirmedPct);
+      h += sensorDots(d.status.snsrBits, sCnt);
+      if (d.status.flags & 0x01)
+        h += "<div class='err-bar'>⚠ Sensor error &bull; confirmed: "
+             + String(d.status.confirmedPct) + "%</div>";
+    } else if (sTyp == SNSR_US) {
+      h += "<div class='us-big'>"
+           "<div class='us-num'>" + String(d.status.confirmedPct) + "%</div>"
+           "<div class='us-lbl'>water level</div></div>";
+      if (d.status.flags & 0x01)
+        h += "<div class='err-bar'>⚠ Sensor error</div>";
+    }
+
+    // -- 3. AUTO CONFIG PANEL (valve devices, always visible) --
+    if (cls == CLS_VALVE) {
+      if (d.configKnown) {
+        bool isAuto = d.config.autoMode;
+        // Separator
+        h += "<div style='margin:10px 0 8px;border-top:1px solid #f0f2f5'></div>";
+        h += "<div style='font-size:10px;color:#95a5a6;font-weight:600;letter-spacing:.4px;margin-bottom:6px'>AUTO CONTROL</div>";
+
+        // Auto mode toggle row
+        h += "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px'>";
+        h += "<span style='font-size:13px;color:#1a252f;font-weight:600'>Auto Mode</span>";
+        if (isBusy) {
+          h += "<span style='font-size:12px;color:#aaa'>–</span>";
+        } else {
+          String onHref  = "/cmd?id=" + String(d.id) + "&a=set_auto&v=1";
+          String offHref = "/cmd?id=" + String(d.id) + "&a=set_auto&v=0";
+          if (isAuto) {
+            h += "<div style='display:flex;gap:6px'>"
+                 "<a href='" + onHref + "' style='padding:4px 12px;border-radius:20px;"
+                 "background:#27ae60;color:#fff;font-size:12px;font-weight:700;text-decoration:none'>ON</a>"
+                 "<a href='" + offHref + "' style='padding:4px 12px;border-radius:20px;"
+                 "background:#f0f2f5;color:#aaa;font-size:12px;font-weight:700;text-decoration:none'>OFF</a>"
+                 "</div>";
+          } else {
+            h += "<div style='display:flex;gap:6px'>"
+                 "<a href='" + onHref + "' style='padding:4px 12px;border-radius:20px;"
+                 "background:#f0f2f5;color:#aaa;font-size:12px;font-weight:700;text-decoration:none'>ON</a>"
+                 "<a href='" + offHref + "' style='padding:4px 12px;border-radius:20px;"
+                 "background:#e74c3c;color:#fff;font-size:12px;font-weight:700;text-decoration:none'>OFF</a>"
+                 "</div>";
+          }
+        }
+        h += "</div>";
+
+        // Threshold row — min / max selectors
+        h += "<div style='display:flex;gap:8px'>";
+
+        // Min selector
+        h += "<div style='flex:1'>";
+        h += "<div style='font-size:10px;color:#95a5a6;margin-bottom:3px'>Open below</div>";
+        if (isBusy) {
+          h += "<div style='font-size:14px;font-weight:700;color:#aaa'>" + String(d.config.minPct) + "%</div>";
+        } else {
+          h += "<div style='display:flex;gap:4px;flex-wrap:wrap'>";
+          const uint8_t lvls[] = {0, 25, 50, 75, 100};
+          for (int li = 0; li < 5; li++) {
+            uint8_t lv = lvls[li];
+            if (lv >= d.config.maxPct) continue;  // min must be < max
+            bool sel = (lv == d.config.minPct);
+            h += "<a href='/cmd?id=" + String(d.id) + "&a=set_min&v=" + String(lv) + "'"
+                 " style='padding:3px 8px;border-radius:8px;font-size:11px;font-weight:700;"
+                 "text-decoration:none;background:" + String(sel ? "#2980b9" : "#eef1f5") + ";"
+                 "color:" + String(sel ? "#fff" : "#555") + "'>" + String(lv) + "%</a>";
+          }
+          h += "</div>";
+        }
+        h += "</div>";
+
+        // Max selector
+        h += "<div style='flex:1'>";
+        h += "<div style='font-size:10px;color:#95a5a6;margin-bottom:3px'>Close above</div>";
+        if (isBusy) {
+          h += "<div style='font-size:14px;font-weight:700;color:#aaa'>" + String(d.config.maxPct) + "%</div>";
+        } else {
+          h += "<div style='display:flex;gap:4px;flex-wrap:wrap'>";
+          const uint8_t lvls2[] = {0, 25, 50, 75, 100};
+          for (int li = 0; li < 5; li++) {
+            uint8_t lv = lvls2[li];
+            if (lv <= d.config.minPct) continue;  // max must be > min
+            bool sel = (lv == d.config.maxPct);
+            h += "<a href='/cmd?id=" + String(d.id) + "&a=set_max&v=" + String(lv) + "'"
+                 " style='padding:3px 8px;border-radius:8px;font-size:11px;font-weight:700;"
+                 "text-decoration:none;background:" + String(sel ? "#2980b9" : "#eef1f5") + ";"
+                 "color:" + String(sel ? "#fff" : "#555") + "'>" + String(lv) + "%</a>";
+          }
+          h += "</div>";
+        }
+        h += "</div>";
+
+        h += "</div>"; // threshold row
+      } else {
+        // Config not yet fetched
+        h += "<div style='margin-top:8px;font-size:11px;color:#bdc3c7'>Auto config not fetched yet</div>";
+      }
+    }
+
+    // -- 4. CONTROL BUTTONS (manual mode only) ----------------
+    if (d.manualMode && (cls == CLS_VALVE || cls == CLS_MOTOR)) {
+      if (isBusy) {
+        h += "<div class='btns'>"
+             "<div class='btn btn-busy'>–</div>"
+             "<div class='btn btn-busy'>–</div>"
+             "</div>"
+             "<div class='executing-bar'>⏳ " + busyLabel + " executing…</div>";
+      } else {
+        h += "<div class='btns'>";
+        if (cls == CLS_VALVE) {
+          h += "<a class='btn btn-open' href='/cmd?id=" + String(d.id) + "&a=open'>▲ OPEN</a>"
+               "<a class='btn btn-close' href='/cmd?id=" + String(d.id) + "&a=close'>▼ CLOSE</a>";
+        } else {
+          h += "<a class='btn btn-on' href='/cmd?id=" + String(d.id) + "&a=on'>▶ ON</a>"
+               "<a class='btn btn-off' href='/cmd?id=" + String(d.id) + "&a=off'>■ OFF</a>";
+        }
+        h += "</div>";
+      }
+    }
+
+    // ── Manual toggle ─────────────────────────────────────
+    if (cls == CLS_VALVE || cls == CLS_MOTOR) {
+      if (isBusy) {
+        h += "<div class='btn-wide btn-busy' style='margin-top:8px'>⏳ Busy</div>";
+      } else if (d.manualMode) {
+        h += "<a class='btn-wide btn-auto' href='/cmd?id=" + String(d.id) + "&a=manual_off'>"
+             "↺ Back to Auto</a>";
+      } else {
+        h += "<a class='btn-wide btn-manual' href='/cmd?id=" + String(d.id) + "&a=manual_on'>"
+             "⚙ Manual Control</a>";
+      }
+    }
+  }
+
+  // ── Remove button ─────────────────────────────────────
+  if (isBusy) {
+    h += "<div class='btn-wide btn-busy' style='margin-top:8px'>✕ Remove</div>";
+  } else {
+    h += "<a class='btn-wide btn-remove' href='/cmd?id=" + String(d.id) + "&a=remove'>"
+         "✕ Remove</a>";
+  }
+
+  h += "</div>"; // card
+  return h;
+}
+
+// ============================================================
+//  DASHBOARD PAGE  /
+// ============================================================
+String buildDashboard() {
+  int refreshMs = busBusy ? 1000 : 5000;
+  String h = "<!DOCTYPE html><html><head>"
+             "<meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             "<title>SenseFlow Master</title>"
+             + css() +
+             "<script>setTimeout(()=>location.reload()," + String(refreshMs) + ")</script>"
+             "</head><body><div class='wrap'>";
+
+  // Header
+  h += "<div class='hdr'>"
+       "<div class='hdr-row'>"
+       "<div class='hdr-title'>SenseFlow Master</div>"
+       "<div class='hdr-badge'>" + String(onlineCount()) + " / " + String(devCount) + " online</div>"
+       "</div>"
+       "<div class='hdr-sub'>" FIRMWARE_CODE " &bull; v" FIRMWARE_VERSION;
+  if (busBusy) h += " &bull; <span style='color:#f39c12'>⏳ executing…</span>";
+  h += "</div></div>";
+
+  // Nav
+  h += "<div class='nav'>"
+       "<a class='nav-on' href='/'>Dashboard</a>"
+       "<a class='nav-off' href='/scan'>Scan Bus</a>"
+       "</div>";
+
+  // Cards
+  if (devCount == 0) {
+    h += "<div class='empty'>"
+         "<div class='empty-icon'>📡</div>"
+         "<div class='empty-txt'>No devices monitored</div>"
+         "<div class='empty-sub'>Go to Scan Bus to discover devices</div>"
+         "</div>";
+  } else {
+    for (int i = 0; i < MAX_DEVICES; i++)
+      if (devs[i].active) h += deviceCard(devs[i]);
+  }
+
+  h += "<div class='footer'>" FIRMWARE_CODE " v" FIRMWARE_VERSION " &bull; refresh " +
+       String(refreshMs/1000) + "s</div>";
+  h += "</div></body></html>";
+  return h;
+}
+
+// ============================================================
+//  SCAN PAGE  /scan
+// ============================================================
+String buildScanPage() {
+  String h = "<!DOCTYPE html><html><head>"
+             "<meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             "<title>Bus Scan</title>"
+             + css();
+
+  if (scanning) {
+    // Auto-refresh every 2s while scan is running
+    h += "<script>setTimeout(()=>location.reload(),2000)</script>";
+  }
+  h += "</head><body><div class='wrap'>";
+
+  // Header
+  h += "<div class='hdr'>"
+       "<div class='hdr-row'>"
+       "<div class='hdr-title'>Bus Scan</div>"
+       "<div class='hdr-badge'>IDs 1–" + String(SCAN_MAX) + "</div>"
+       "</div>"
+       "<div class='hdr-sub'>Discover RS485 devices</div>"
+       "</div>";
+
+  // Nav
+  h += "<div class='nav'>"
+       "<a class='nav-off' href='/'>Dashboard</a>"
+       "<a class='nav-on' href='/scan'>Scan Bus</a>"
+       "</div>";
+
+  if (scanning) {
+    // Scanning in progress
+    h += "<div class='scan-spinner'>"
+         "<div style='font-size:32px;margin-bottom:10px'>⟳</div>"
+         "Scanning bus… please wait"
+         "</div>";
+  } else {
+    // Scan Now / Rescan button
+    h += "<a class='btn-wide btn-scan' href='/scan?run=1' style='margin-bottom:14px'>"
+         + String(scanDone ? "↺ Rescan" : "⟳ Scan Now") + "</a>";
+
+    if (!scanDone) {
+      h += "<div class='empty'>"
+           "<div class='empty-icon'>🔍</div>"
+           "<div class='empty-txt'>Ready to scan</div>"
+           "<div class='empty-sub'>Tap Scan Now to discover devices on the bus</div>"
+           "</div>";
+    } else if (scanCount == 0) {
+      h += "<div class='empty'>"
+           "<div class='empty-icon'>🔇</div>"
+           "<div class='empty-txt'>No devices found</div>"
+           "<div class='empty-sub'>Check wiring and RS485 bus power</div>"
+           "</div>";
+    } else {
+      h += "<div style='font-size:11px;color:#95a5a6;margin-bottom:8px'>"
+           + String(scanCount) + " device(s) found on bus</div>";
+      h += "<div class='card'>";
+      for (int i = 0; i < scanCount; i++) {
+        ScanResult& sr = scanRes[i];
+        if (!sr.valid) continue;
+        int idx = findDev(sr.id);
+        bool added = idx >= 0;
+
+        h += "<div class='scan-row'>";
+        h += "<div>";
+        h += "<div class='scan-id'>ID " + String(sr.id);
+        if (added) h += " &bull; " + String(devs[idx].name);
+        h += "</div>";
+        h += "<div class='scan-type'>" + String(clsName(sr.cap.cls));
+        if (sr.cap.snsrType != SNSR_NONE)
+          h += " + " + String(snsrName(sr.cap.snsrType)) + "(" + String(sr.cap.snsrCount) + ")";
+        h += "</div></div>";
+
+        if (added) {
+          h += "<span class='btn-added'>✓ Added</span>";
+        } else {
+          h += "<a class='btn-add' href='/cmd?id=" + String(sr.id) + "&a=add&from=scan'>+ Add</a>";
+        }
+        h += "</div>"; // scan-row
+      }
+      h += "</div>"; // card
+    }
+  }
+
+  h += "<div class='footer'>" FIRMWARE_CODE " v" FIRMWARE_VERSION "</div>";
+  h += "</div></body></html>";
+  return h;
+}
+
+// ============================================================
+//  RENAME PAGE  /rename?id=X
+// ============================================================
+String buildRenamePage(uint8_t id, const char* currentName) {
+  String h = "<!DOCTYPE html><html><head>"
+             "<meta charset='utf-8'>"
+             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             "<title>Rename Device</title>"
+             + css() +
+             "</head><body><div class='wrap'>";
+
+  h += "<div class='hdr'>"
+       "<div class='hdr-title'>Rename Device</div>"
+       "<div class='hdr-sub'>ID " + String(id) + "</div>"
+       "</div>";
+
+  h += "<div class='rename-form'>"
+       "<div style='font-size:13px;color:#7f8c8d;margin-bottom:4px'>Current name</div>"
+       "<div style='font-size:15px;font-weight:700;margin-bottom:12px'>" + String(currentName) + "</div>"
+       "<div style='font-size:13px;color:#7f8c8d;margin-bottom:4px'>New name (max 15 chars)</div>"
+       "<form action='/rename' method='GET'>"
+       "<input type='hidden' name='id' value='" + String(id) + "'>"
+       "<input class='rename-input' type='text' name='name' "
+       "maxlength='15' placeholder='Enter new name' autocomplete='off'>"
+       "<button class='btn-wide btn-manual' type='submit'>💾 Save</button>"
+       "</form>"
+       "<a class='btn-wide btn-auto' href='/' style='margin-top:8px;text-align:center;display:block;"
+       "text-decoration:none;padding:10px;border-radius:10px;font-size:12px;font-weight:700'>"
+       "✕ Cancel</a>"
+       "</div>";
+
+  h += "<div class='footer'>" FIRMWARE_CODE " v" FIRMWARE_VERSION "</div>";
+  h += "</div></body></html>";
+  return h;
+}
+
+// ============================================================
+//  SETUP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  rs485.begin(RS485_BAUD, SERIAL_8N1, RS485_RX, RS485_TX);
+
+  for (int i = 0; i < MAX_DEVICES; i++) devs[i].active = false;
+  for (int i = 0; i < SCAN_MAX;    i++) scanRes[i].valid = false;
+  delay(500);
+
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+
+  // ── mvsConnect setup ──────────────────────────────────────
+  // Dashboard
+  mvs.setCustomHTML([]() { return buildDashboard(); });
+
+  // Scan page
+  mvs.addEndpoint("/scan", []() {
+    WebServer* srv = mvs.getServer();
+    if (srv->hasArg("run") && !scanning) {
+      scanRequested = true;  // let loop() run the scan
+    }
+    srv->send(200, "text/html", buildScanPage());
+  });
+
+  // Rename page
+  mvs.addEndpoint("/rename", []() {
+    WebServer* srv = mvs.getServer();
+    if (!srv->hasArg("id")) { srv->send(400, "text/plain", "bad request"); return; }
+    uint8_t id = (uint8_t)srv->arg("id").toInt();
+
+    // If name param present → save and redirect
+    if (srv->hasArg("name")) {
+      String nm = srv->arg("name"); nm.trim();
+      if (nm.length()) renameDevice(id, nm.c_str());
+      srv->sendHeader("Location", "/");
+      srv->send(302, "text/plain", ""); return;
+    }
+
+    // Show rename page
+    int idx = findDev(id);
+    if (idx < 0) { srv->send(404, "text/plain", "not found"); return; }
+    srv->send(200, "text/html", buildRenamePage(id, devs[idx].name));
+  });
+
+  // /cmd — all state-changing actions
+  mvs.addEndpoint("/cmd", []() {
+    WebServer* srv = mvs.getServer();
+    if (!srv->hasArg("id") || !srv->hasArg("a")) {
+      srv->send(400, "text/plain", "bad request"); return;
+    }
+
+    uint8_t id     = (uint8_t)srv->arg("id").toInt();
+    String  action = srv->arg("a");
+    String  from   = srv->hasArg("from") ? srv->arg("from") : "";
+    String  redir  = (from == "scan") ? "/scan" : "/";
+
+    // Add (from scan page)
+    if (action == "add") {
+      addDevice(id);
+      srv->sendHeader("Location", "/scan");
+      srv->send(302, "text/plain", ""); return;
+    }
+
+    // Remove
+    if (action == "remove") {
+      removeDevice(id);
+      srv->sendHeader("Location", "/");
+      srv->send(302, "text/plain", ""); return;
+    }
+
+    int idx = findDev(id);
+    if (idx < 0) { srv->send(404, "text/plain", "not found"); return; }
+    Device& d = devs[idx];
+
+    // Manual mode toggles
+    if (action == "manual_on") {
+      d.manualMode = true; d.manualStartMs = millis();
+      Serial.printf("[MANUAL ON]  %s\n", d.name);
+    } else if (action == "manual_off") {
+      d.manualMode = false;
+      Serial.printf("[MANUAL OFF] %s\n", d.name);
+
+    // Auto config set actions
+    } else if (action == "set_auto" || action == "set_min" || action == "set_max") {
+      if (!srv->hasArg("v")) { srv->send(400, "text/plain", "missing v"); return; }
+      uint8_t val = (uint8_t)srv->arg("v").toInt();
+      if      (action == "set_auto") ctrlSetConfig(id, CMD_SET_AUTO_MODE,  val, "AUTO_MODE");
+      else if (action == "set_min")  ctrlSetConfig(id, CMD_SET_MIN_LEVEL,  val, "MIN_LEVEL");
+      else if (action == "set_max")  ctrlSetConfig(id, CMD_SET_MAX_LEVEL,  val, "MAX_LEVEL");
+
+    // Control commands
+    } else if (action == "open" || action == "close" ||
+               action == "on"   || action == "off") {
+      if (!d.manualMode) { srv->send(403, "text/plain", "manual mode off"); return; }
+      if (busBusy)       { /* bus busy — just redirect, UI shows busy */ }
+      else {
+        d.manualStartMs = millis();
+        if      (action == "open")  ctrlCmd(id, CMD_VALVE_OPEN);
+        else if (action == "close") ctrlCmd(id, CMD_VALVE_CLOSE);
+        else if (action == "on")    ctrlCmd(id, CMD_MOTOR_ON);
+        else if (action == "off")   ctrlCmd(id, CMD_MOTOR_OFF);
+      }
+    } else {
+      srv->send(400, "text/plain", "unknown action"); return;
+    }
+
+    srv->sendHeader("Location", redir);
+    srv->send(302, "text/plain", "");
+  });
+
+  mvs.begin();
+
+  if (mvs.connectToSavedWiFi(10000))
+    Serial.println("STA: " + WiFi.localIP().toString());
+  else
+    Serial.println(F("AP only mode"));
+
+  mvsota.begin(DEVICE_NAME, FIRMWARE_VERSION, FIRMWARE_CODE);
+  mvsota.onStart([]()         { Serial.println(F("[OTA] Starting")); });
+  mvsota.onEnd([](bool ok)    { Serial.println(ok ? "[OTA] OK" : "[OTA] FAILED"); });
+  mvsota.onError([](const char* e) { Serial.printf("[OTA] Error: %s\n", e); });
+
+  Serial.println(F("\n+------------------------------------------+"));
+  Serial.println(F("|   SenseFlow RS485 Master  v12.0.0       |"));
+  Serial.println(F("|   Code: SF-MASTER-2026-12               |"));
+  Serial.println(F("+------------------------------------------+"));
+  Serial.printf ("|   AP  : %-32s|\n", AP_SSID);
+  Serial.printf ("|   Pass: %-32s|\n", AP_PASSWORD);
+  Serial.printf ("|   IP  : %-32s|\n", WiFi.softAPIP().toString().c_str());
+  Serial.printf ("|   Port: %-32d|\n", MVS_PORT);
+  Serial.println(F("|   OTA : port 8089                        |"));
+  Serial.println(F("|   Serial: 'help' for commands            |"));
+  Serial.println(F("+------------------------------------------+\n"));
+}
+
+// ============================================================
+//  LOOP
+// ============================================================
+void loop() {
+  mvs.handle();
+  if (!mvsota.isUpdating()) mvsota.handle();
+
+  // Serial input
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuf.length()) { processSerial(inputBuf); inputBuf = ""; }
+    } else { inputBuf += c; }
+  }
+
+  // Run scan if requested (non-blocking: runs here, not inside HTTP handler)
+  if (scanRequested && !scanning && !busBusy) runScan();
+
+  // Poll cycle
+  runPoll();
+}

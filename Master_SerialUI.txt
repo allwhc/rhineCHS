@@ -1,0 +1,939 @@
+// ============================================================
+//  SenseFlow RS485 Master
+//  Version  : 1.0.0
+//  Code     : SF-MASTER-2026-1
+//
+//  -- What this does ---------------------------------------
+//  General purpose master for SenseFlow RS485 bus.
+//  Scans for devices, user selects which to monitor,
+//  polls them round-robin, renders device-type-aware
+//  status on Serial monitor.
+//
+//  -- Protocol ---------------------------------------------
+//  Master → Slave: [0xAA][ID][CMD][LEN][PAYLOAD...][XOR]
+//  Slave → Master: [0xBB][ID][CMD][LEN][PAYLOAD...][XOR]
+//
+//  Commands sent by master:
+//    0x01 PING        → expects PONG  (capability info)
+//    0x10 GET_STATUS  → expects STATUS_RESP
+//    0x20 VALVE_OPEN  → expects ACK
+//    0x21 VALVE_CLOSE → expects ACK
+//
+//  Responses from slave:
+//    0x02 PONG        4B [class][sensorType][sensorCount][flags]
+//    0x11 STATUS_RESP 4B [valveState][sensorBits][confirmedPct][flags]
+//    0x30 ACK         1B [result code]
+//    0xFF ERROR       1B [error code]
+//
+//  -- Device capability flags (PONG featureFlags) ----------
+//    bit0 = hasValve
+//    bit1 = hasRelay
+//    bit2 = hasFaultDetection
+//
+//  -- STATUS_RESP valve states -----------------------------
+//    0=RECOVERY 1=OPENING 2=OPEN 3=CLOSING
+//    4=CLOSED   5=FAULT   6=LS_ERROR
+//
+//  -- STATUS_RESP flags ------------------------------------
+//    bit0 = sensorError
+//    bit1 = faultRetrying
+//    bit2 = relayFwd
+//    bit3 = relayRev
+//
+//  -- ACK result codes -------------------------------------
+//    0x00 executed   0x01 already   0x02 fault
+//    0x03 ls_error   0x04 recovery
+//
+//  -- Poll rates -------------------------------------------
+//    Online  → every 5s
+//    Offline → every 30s (keep trying quietly)
+//    3 consecutive failures → mark offline
+//
+//  -- Serial commands --------------------------------------
+//    scan           Scan bus IDs 1-50 for devices
+//    add <id>       Add device to monitor list
+//    remove <id>    Remove device from monitor list
+//    name <id> <n>  Rename device (max 15 chars)
+//    list           Show all monitored devices + status
+//    open <id>      Send VALVE_OPEN to device
+//    close <id>     Send VALVE_CLOSE to device
+//    status <id>    Force immediate GET_STATUS
+//    help           Show command list
+//
+//  -- Firebase (next phase) --------------------------------
+//  DeviceStatus struct holds all data ready to push.
+//  Add Firebase push after successful poll in updateDevice().
+//
+//  -- WhatsApp alerts (next phase) -------------------------
+//  Check device status flags after each poll in updateDevice().
+//  Trigger alert if valveState == FAULT and cooldown elapsed.
+//
+//  WIRING:
+//    ESP32 GPIO16 (UART2 RX) ←-- RS485 Module TXD
+//    ESP32 GPIO17 (UART2 TX) --→ RS485 Module RXD
+//    ESP32 3.3V              --→ RS485 Module VCC
+//    ESP32 GND               --→ RS485 Module GND
+//    RS485 Bus: A↔A  B↔B  GND↔GND  daisy-chain all nodes
+//
+//  Serial monitor: 115200 baud
+// ============================================================
+
+#include <HardwareSerial.h>
+
+// -- RS485 pins ------------------------------------------------
+#define RS485_RX_PIN     16
+#define RS485_TX_PIN     17
+#define RS485_BAUD       9600
+
+// -- Scan range ------------------------------------------------
+#define SCAN_ID_MIN      1
+#define SCAN_ID_MAX      50
+
+// -- Monitor list ----------------------------------------------
+#define MAX_MONITORED    20    // max devices in monitor list
+
+// -- Poll rates ------------------------------------------------
+#define POLL_INTERVAL_ONLINE_MS   5000UL
+#define POLL_INTERVAL_OFFLINE_MS  30000UL
+#define OFFLINE_THRESHOLD         3      // consecutive fails → offline
+
+// -- Timeouts --------------------------------------------------
+#define RESPONSE_TIMEOUT_MS  300UL   // normal poll response wait
+#define SCAN_TIMEOUT_MS      200UL   // scan PING response wait
+#define MAX_RETRIES          3       // attempts before recording fail
+
+// -- Protocol --------------------------------------------------
+#define MASTER_HEADER    0xAA
+#define SLAVE_HEADER     0xBB
+
+#define CMD_PING         0x01
+#define CMD_GET_STATUS   0x10
+#define CMD_VALVE_OPEN   0x20
+#define CMD_VALVE_CLOSE  0x21
+
+#define RESP_PONG        0x02
+#define RESP_STATUS      0x11
+#define RESP_ACK         0x30
+#define RESP_ERROR       0xFF
+
+// ACK result codes
+#define ACK_EXECUTED     0x00
+#define ACK_ALREADY      0x01
+#define ACK_FAULT        0x02
+#define ACK_LS_ERROR     0x03
+#define ACK_RECOVERY     0x04
+
+// Capability feature flags
+#define CAP_HAS_VALVE    0x01
+#define CAP_HAS_RELAY    0x02
+#define CAP_HAS_FAULT    0x04
+
+// Sensor types
+#define SENSOR_NONE      0x00
+#define SENSOR_DIP       0x01
+#define SENSOR_ULTRASONIC 0x02
+
+// Device classes
+#define CLASS_VALVE      0x01
+#define CLASS_SENSOR     0x02
+
+// -- Valve state names -----------------------------------------
+const char* VALVE_STATE_NAMES[] = {
+  "RECOVERY", "OPENING", "OPEN", "CLOSING",
+  "CLOSED", "FAULT", "LS_ERROR"
+};
+
+// -- Structs ---------------------------------------------------
+
+struct DeviceCapability {
+  uint8_t deviceClass;    // CLASS_VALVE / CLASS_SENSOR
+  uint8_t sensorType;     // SENSOR_DIP / SENSOR_ULTRASONIC / SENSOR_NONE
+  uint8_t sensorCount;    // number of sensors
+  uint8_t featureFlags;   // CAP_HAS_VALVE | CAP_HAS_RELAY | CAP_HAS_FAULT
+};
+
+// -- Firebase-ready status struct ------------------------------
+// All fields populated after each successful poll.
+// Next phase: pass this struct to a pushToFirebase() function.
+struct DeviceStatus {
+  uint8_t  valveState;    // 0-6, valid only if hasValve
+  uint8_t  sensorBits;    // bit per sensor, valid if sensorCount > 0
+  uint8_t  confirmedPct;  // 0/25/50/75/100
+  uint8_t  flags;         // bit0=sensorError bit1=faultRetrying
+                          // bit2=relayFwd    bit3=relayRev
+};
+
+struct MonitoredDevice {
+  uint8_t          id;
+  char             name[16];          // user-assigned, default "Tank-{id}"
+  bool             active;            // slot in use
+  bool             online;
+  bool             capKnown;          // PONG received at least once
+  DeviceCapability cap;
+  DeviceStatus     status;
+  unsigned long    lastSeenMs;        // millis of last successful poll
+  int              consecutiveFails;
+  unsigned long    lastPollMs;        // millis of last poll attempt
+
+  // comm stats
+  unsigned long    totalSuccess;
+  unsigned long    totalFails;
+};
+
+// -- Globals ---------------------------------------------------
+HardwareSerial rs485(2);
+
+MonitoredDevice devices[MAX_MONITORED];
+int             deviceCount = 0;
+
+// Poll round-robin index
+int             pollIndex   = 0;
+
+String          inputBuffer = "";
+
+// Bus busy flag — set during any RS485 transaction
+volatile bool   busBusy     = false;
+
+// ============================================================
+//  UTILITY — find device slot by ID
+// ============================================================
+int findDevice(uint8_t id) {
+  for (int i = 0; i < MAX_MONITORED; i++) {
+    if (devices[i].active && devices[i].id == id) return i;
+  }
+  return -1;
+}
+
+// ============================================================
+//  UTILITY — find free slot
+// ============================================================
+int findFreeSlot() {
+  for (int i = 0; i < MAX_MONITORED; i++) {
+    if (!devices[i].active) return i;
+  }
+  return -1;
+}
+
+// ============================================================
+//  UTILITY — default name
+// ============================================================
+void setDefaultName(MonitoredDevice &d) {
+  snprintf(d.name, sizeof(d.name), "Tank-%d", d.id);
+}
+
+// ============================================================
+//  CHECKSUM — XOR of ID, CMD, LEN, PAYLOAD bytes
+// ============================================================
+uint8_t computeChecksum(uint8_t id, uint8_t cmd,
+                        uint8_t payLen, uint8_t *payload) {
+  uint8_t x = id ^ cmd ^ payLen;
+  for (uint8_t i = 0; i < payLen; i++) x ^= payload[i];
+  return x;
+}
+
+// ============================================================
+//  LOW LEVEL — send frame to slave
+//  [0xAA][ID][CMD][LEN][PAYLOAD...][XOR]
+// ============================================================
+void sendFrame(uint8_t id, uint8_t cmd,
+               uint8_t *payload = nullptr, uint8_t payLen = 0) {
+  busBusy = true;
+  // Flush RX before sending
+  while (rs485.available()) rs485.read();
+
+  uint8_t chk = computeChecksum(id, cmd, payLen, payload);
+
+  rs485.write(MASTER_HEADER);
+  rs485.write(id);
+  rs485.write(cmd);
+  rs485.write(payLen);
+  if (payLen > 0 && payload != nullptr) {
+    rs485.write(payload, payLen);
+  }
+  rs485.write(chk);
+  rs485.flush();
+
+  delay(5);  // auto flow control switch time
+}
+
+// ============================================================
+//  LOW LEVEL — read response frame with timeout
+//  Returns true on valid frame, fills respCmd/payload/payLen
+// ============================================================
+bool readResponse(uint8_t expectedId, uint8_t &respCmd,
+                  uint8_t *payload, uint8_t &payLen,
+                  unsigned long timeoutMs) {
+
+  // Wait for at least 5 bytes (min frame)
+  unsigned long start = millis();
+  while (rs485.available() < 5) {
+    if (millis() - start > timeoutMs) { busBusy = false; return false; }
+  }
+
+  // Read header
+  uint8_t header = rs485.read();
+  if (header != SLAVE_HEADER) {
+    while (rs485.available()) rs485.read();
+    busBusy = false;
+    return false;
+  }
+
+  // Read ID, CMD, LEN - wait if needed
+  start = millis();
+  while (rs485.available() < 3) {
+    if (millis() - start > 20) {
+      while (rs485.available()) rs485.read();
+      busBusy = false;
+      return false;
+    }
+  }
+
+  uint8_t rxId  = rs485.read();
+  respCmd       = rs485.read();
+  uint8_t rxLen = rs485.read();
+
+  if (rxId != expectedId || rxLen > 8) {
+    while (rs485.available()) rs485.read();
+    busBusy = false;
+    return false;
+  }
+
+  // Wait for payload + checksum
+  uint8_t need = rxLen + 1;
+  start = millis();
+  while ((uint8_t)rs485.available() < need) {
+    if (millis() - start > 30) {
+      while (rs485.available()) rs485.read();
+      busBusy = false;
+      return false;
+    }
+  }
+
+  uint8_t buf[8] = {0};
+  for (uint8_t i = 0; i < rxLen; i++) buf[i] = rs485.read();
+  uint8_t rxChk = rs485.read();
+  while (rs485.available()) rs485.read();
+
+  // Verify checksum
+  uint8_t expChk = computeChecksum(rxId, respCmd, rxLen, buf);
+  if (rxChk != expChk) {
+    busBusy = false;
+    return false;
+  }
+
+  // Copy out
+  payLen = rxLen;
+  for (uint8_t i = 0; i < rxLen; i++) payload[i] = buf[i];
+  busBusy = false;
+  return true;
+}
+
+// ============================================================
+//  SEND WITH RETRY
+//  Returns true on success, fills respCmd/payload/payLen
+// ============================================================
+bool sendWithRetry(uint8_t id, uint8_t cmd,
+                   uint8_t *txPayload, uint8_t txPayLen,
+                   uint8_t &respCmd, uint8_t *rxPayload,
+                   uint8_t &rxPayLen,
+                   unsigned long timeoutMs = RESPONSE_TIMEOUT_MS) {
+  for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    sendFrame(id, cmd, txPayload, txPayLen);
+    if (readResponse(id, respCmd, rxPayload, rxPayLen, timeoutMs)) {
+      return true;
+    }
+    if (attempt < MAX_RETRIES) delay(50);
+  }
+  return false;
+}
+
+// ============================================================
+//  PING A DEVICE — fills capability if PONG received
+//  Returns true if device responded
+// ============================================================
+bool pingDevice(uint8_t id, DeviceCapability &cap) {
+  uint8_t respCmd   = 0;
+  uint8_t rxPay[8]  = {0};
+  uint8_t rxLen     = 0;
+
+  bool ok = sendWithRetry(id, CMD_PING, nullptr, 0,
+                          respCmd, rxPay, rxLen, SCAN_TIMEOUT_MS);
+  if (!ok || respCmd != RESP_PONG || rxLen < 4) return false;
+
+  cap.deviceClass  = rxPay[0];
+  cap.sensorType   = rxPay[1];
+  cap.sensorCount  = rxPay[2];
+  cap.featureFlags = rxPay[3];
+  return true;
+}
+
+// ============================================================
+//  GET STATUS — fills DeviceStatus
+//  Returns true on success
+// ============================================================
+bool getStatus(uint8_t id, DeviceStatus &status) {
+  uint8_t respCmd  = 0;
+  uint8_t rxPay[8] = {0};
+  uint8_t rxLen    = 0;
+
+  bool ok = sendWithRetry(id, CMD_GET_STATUS, nullptr, 0,
+                          respCmd, rxPay, rxLen);
+  if (!ok || respCmd != RESP_STATUS || rxLen < 4) return false;
+
+  status.valveState   = rxPay[0];
+  status.sensorBits   = rxPay[1];
+  status.confirmedPct = rxPay[2];
+  status.flags        = rxPay[3];
+  return true;
+}
+
+// ============================================================
+//  SEND VALVE COMMAND — returns ACK result byte or 0xFF on fail
+// ============================================================
+uint8_t sendValveCmd(uint8_t id, uint8_t cmd) {
+  uint8_t respCmd  = 0;
+  uint8_t rxPay[8] = {0};
+  uint8_t rxLen    = 0;
+
+  bool ok = sendWithRetry(id, cmd, nullptr, 0,
+                          respCmd, rxPay, rxLen);
+  if (!ok || respCmd != RESP_ACK || rxLen < 1) return 0xFF;
+  return rxPay[0];
+}
+
+// ============================================================
+//  UPDATE DEVICE — called each poll cycle
+//  Polls status, updates struct, marks online/offline
+//  -- Firebase next phase ----------------------------------
+//  After successful getStatus(), call pushToFirebase(d) here.
+//  -- WhatsApp next phase ----------------------------------
+//  After status update, check d.status.valveState == 5 (FAULT)
+//  and trigger alert with cooldown here.
+// ============================================================
+void updateDevice(MonitoredDevice &d) {
+  d.lastPollMs = millis();
+
+  // If capability not known yet, PING first
+  if (!d.capKnown) {
+    if (pingDevice(d.id, d.cap)) {
+      d.capKnown = true;
+      Serial.print(F("[POLL] Got capability for "));
+      Serial.println(d.name);
+    }
+  }
+
+  bool ok = getStatus(d.id, d.status);
+
+  if (ok) {
+    bool wasOffline = !d.online;
+    d.online            = true;
+    d.consecutiveFails  = 0;
+    d.lastSeenMs        = millis();
+    d.totalSuccess++;
+
+    if (wasOffline) {
+      Serial.print(F("[ONLINE] "));
+      Serial.println(d.name);
+    }
+    // -- Firebase push here in next phase ------------------
+    // pushToFirebase(d);
+  } else {
+    d.consecutiveFails++;
+    d.totalFails++;
+
+    if (d.consecutiveFails >= OFFLINE_THRESHOLD && d.online) {
+      d.online = false;
+      Serial.print(F("[OFFLINE] "));
+      Serial.println(d.name);
+    }
+  }
+}
+
+// ============================================================
+//  POLL CYCLE — non-blocking, called every loop tick
+//  Picks next device due for polling using millis()
+// ============================================================
+void runPollCycle() {
+  if (deviceCount == 0) return;
+  if (busBusy) return;  // user command in progress, skip this tick
+
+  unsigned long now      = millis();
+  unsigned long interval = 0;
+
+  // Find next device due for poll starting from pollIndex
+  for (int i = 0; i < deviceCount; i++) {
+    int idx = (pollIndex + i) % deviceCount;
+    MonitoredDevice &d = devices[idx];
+    if (!d.active) continue;
+
+    interval = d.online ? POLL_INTERVAL_ONLINE_MS
+                        : POLL_INTERVAL_OFFLINE_MS;
+
+    if (now - d.lastPollMs >= interval) {
+      updateDevice(d);
+      pollIndex = (idx + 1) % deviceCount;
+      return;  // one device per loop tick
+    }
+  }
+}
+
+// ============================================================
+//  SCAN BUS — PING all IDs SCAN_ID_MIN to SCAN_ID_MAX
+// ============================================================
+void scanBus() {
+  Serial.println(F("\n+-------------------------------------+"));
+  Serial.println(F("|  SCANNING BUS...                    |"));
+  Serial.print  (F("|  IDs "));
+  Serial.print  (SCAN_ID_MIN);
+  Serial.print  (F(" to "));
+  Serial.print  (SCAN_ID_MAX);
+  Serial.println(F("                          |"));
+  Serial.println(F("+-------------------------------------+"));
+
+  int found = 0;
+
+  for (uint8_t id = SCAN_ID_MIN; id <= SCAN_ID_MAX; id++) {
+    DeviceCapability cap;
+    if (pingDevice(id, cap)) {
+      found++;
+      Serial.print(F("  ["));
+      Serial.print(id);
+      Serial.print(F("] FOUND  class:"));
+
+      if      (cap.deviceClass == CLASS_VALVE)  Serial.print(F("valve"));
+      else if (cap.deviceClass == CLASS_SENSOR) Serial.print(F("sensor"));
+      else                                      Serial.print(cap.deviceClass, HEX);
+
+      Serial.print(F("  sensor:"));
+      if      (cap.sensorType == SENSOR_DIP)        Serial.print(F("DIP"));
+      else if (cap.sensorType == SENSOR_ULTRASONIC)  Serial.print(F("Ultrasonic"));
+      else                                           Serial.print(F("none"));
+
+      Serial.print(F("("));
+      Serial.print(cap.sensorCount);
+      Serial.print(F(")  flags:0x"));
+      Serial.print(cap.featureFlags, HEX);
+
+      // Show if already monitored
+      if (findDevice(id) >= 0) Serial.print(F("  [monitoring]"));
+      Serial.println();
+    }
+  }
+
+  Serial.print(F("  Found: "));
+  Serial.print(found);
+  Serial.println(F(" device(s)"));
+  Serial.println(F("  Use 'add <id>' to start monitoring"));
+}
+
+// ============================================================
+//  PRINT SENSOR BITS — shows which sensors are wet
+// ============================================================
+void printSensorBits(uint8_t bits, uint8_t count) {
+  // Print W(et) or D(ry) for each sensor
+  for (uint8_t i = 0; i < count && i < 8; i++) {
+    bool wet = bits & (1 << i);
+    Serial.print(wet ? F("W") : F("D"));
+  }
+}
+
+// ============================================================
+//  PRINT LEVEL BAR — ASCII progress bar
+// ============================================================
+void printLevelBar(uint8_t pct) {
+  // 10 char bar
+  int filled = (pct * 10) / 100;
+  Serial.print(F("["));
+  for (int i = 0; i < 10; i++) Serial.print(i < filled ? F("#") : F("-"));
+  Serial.print(F("] "));
+  Serial.print(pct);
+  Serial.print(F("%"));
+}
+
+// ============================================================
+//  PRINT DEVICE CARD — type-aware display
+// ============================================================
+void printDeviceCard(MonitoredDevice &d) {
+  bool hasValve  = d.cap.featureFlags & CAP_HAS_VALVE;
+  bool hasSensor = d.cap.sensorCount > 0;
+  bool hasDIP    = d.cap.sensorType == SENSOR_DIP;
+  bool hasUS     = d.cap.sensorType == SENSOR_ULTRASONIC;
+
+  Serial.print(F("+-- "));
+  Serial.print(d.name);
+  Serial.print(F(" [ID:"));
+  Serial.print(d.id);
+  Serial.println(F("] ----------------------"));
+
+  if (!d.online) {
+    Serial.println(F("|  OFFLINE"));
+    unsigned long ago = (millis() - d.lastSeenMs) / 1000;
+    if (d.lastSeenMs > 0) {
+      Serial.print(F("|  Last seen: "));
+      if (ago < 60) {
+        Serial.print(ago); Serial.println(F("s ago"));
+      } else {
+        Serial.print(ago / 60); Serial.print(F("m "));
+        Serial.print(ago % 60); Serial.println(F("s ago"));
+      }
+    } else {
+      Serial.println(F("|  Never seen"));
+    }
+    Serial.println(F("+-----------------------------------------"));
+    return;
+  }
+
+  // -- Valve section -----------------------------------------
+  if (hasValve) {
+    uint8_t vs = d.status.valveState;
+    Serial.print(F("|  Valve : "));
+    if (vs < 7) Serial.print(VALVE_STATE_NAMES[vs]);
+    else        Serial.print(vs);
+
+    if (vs == 5) { // FAULT
+      bool retrying = d.status.flags & 0x02;
+      Serial.print(retrying ? F("  (retrying)") : F("  (waiting)"));
+    }
+    Serial.println();
+
+    // Relay state
+    bool rFwd = d.status.flags & 0x04;
+    bool rRev = d.status.flags & 0x08;
+    if (rFwd || rRev) {
+      Serial.print(F("|  Relay : "));
+      if (rFwd) Serial.print(F("FWD "));
+      if (rRev) Serial.print(F("REV "));
+      Serial.println();
+    }
+  }
+
+  // -- Sensor section ----------------------------------------
+  if (hasSensor) {
+    if (hasDIP) {
+      // DIP — show dots + bar
+      Serial.print(F("|  Level : "));
+      printLevelBar(d.status.confirmedPct);
+      Serial.println();
+
+      Serial.print(F("|  Sensors("));
+      Serial.print(d.cap.sensorCount);
+      Serial.print(F("): "));
+      printSensorBits(d.status.sensorBits, d.cap.sensorCount);
+      Serial.println();
+
+      // Sensor error
+      if (d.status.flags & 0x01) {
+        Serial.print(F("|  SENSOR ERROR  confirmed: "));
+        Serial.print(d.status.confirmedPct);
+        Serial.println(F("%"));
+      }
+    } else if (hasUS) {
+      // Ultrasonic — single level value
+      Serial.print(F("|  Level : "));
+      Serial.print(d.status.confirmedPct);
+      Serial.println(F("%"));
+    }
+  }
+
+  // -- Stats -------------------------------------------------
+  Serial.print(F("|  OK:"));
+  Serial.print(d.totalSuccess);
+  Serial.print(F("  Fail:"));
+  Serial.print(d.totalFails);
+  unsigned long ago = (millis() - d.lastSeenMs) / 1000;
+  Serial.print(F("  Polled:"));
+  Serial.print(ago);
+  Serial.println(F("s ago"));
+
+  Serial.println(F("+-----------------------------------------"));
+}
+
+// ============================================================
+//  LIST ALL MONITORED DEVICES
+// ============================================================
+void listDevices() {
+  if (deviceCount == 0) {
+    Serial.println(F("  No devices monitored. Use 'add <id>'"));
+    return;
+  }
+  Serial.println();
+  for (int i = 0; i < MAX_MONITORED; i++) {
+    if (devices[i].active) printDeviceCard(devices[i]);
+  }
+}
+
+// ============================================================
+//  ADD DEVICE TO MONITOR LIST
+// ============================================================
+void addDevice(uint8_t id) {
+  if (findDevice(id) >= 0) {
+    Serial.print(F("  Already monitoring ID ")); Serial.println(id);
+    return;
+  }
+  int slot = findFreeSlot();
+  if (slot < 0) {
+    Serial.println(F("  Monitor list full (max 20)"));
+    return;
+  }
+
+  MonitoredDevice &d    = devices[slot];
+  d.id                  = id;
+  d.active              = true;
+  d.online              = false;
+  d.capKnown            = false;
+  d.consecutiveFails    = 0;
+  d.lastSeenMs          = 0;
+  d.lastPollMs          = 0;
+  d.totalSuccess        = 0;
+  d.totalFails          = 0;
+  d.status              = {0, 0, 0, 0};
+  d.cap                 = {0, 0, 0, 0};
+  setDefaultName(d);
+
+  // Try to get capability immediately
+  if (pingDevice(id, d.cap)) {
+    d.capKnown = true;
+    Serial.print(F("  Added: ")); Serial.print(d.name);
+    Serial.print(F("  class:"));
+    if      (d.cap.deviceClass == CLASS_VALVE)  Serial.print(F("valve"));
+    else if (d.cap.deviceClass == CLASS_SENSOR) Serial.print(F("sensor"));
+    Serial.print(F("  sensor:"));
+    if      (d.cap.sensorType == SENSOR_DIP)       Serial.print(F("DIP"));
+    else if (d.cap.sensorType == SENSOR_ULTRASONIC) Serial.print(F("Ultrasonic"));
+    else                                            Serial.print(F("none"));
+    Serial.print(F("("));
+    Serial.print(d.cap.sensorCount);
+    Serial.println(F(")"));
+  } else {
+    Serial.print(F("  Added: ")); Serial.print(d.name);
+    Serial.println(F("  (device not responding - will retry on poll)"));
+  }
+
+  deviceCount++;
+}
+
+// ============================================================
+//  REMOVE DEVICE
+// ============================================================
+void removeDevice(uint8_t id) {
+  int idx = findDevice(id);
+  if (idx < 0) {
+    Serial.print(F("  ID ")); Serial.print(id);
+    Serial.println(F(" not in monitor list"));
+    return;
+  }
+  Serial.print(F("  Removed: ")); Serial.println(devices[idx].name);
+  devices[idx].active = false;
+  deviceCount--;
+  if (deviceCount < 0) deviceCount = 0;
+}
+
+// ============================================================
+//  RENAME DEVICE
+// ============================================================
+void renameDevice(uint8_t id, const char *newName) {
+  int idx = findDevice(id);
+  if (idx < 0) {
+    Serial.print(F("  ID ")); Serial.print(id);
+    Serial.println(F(" not in monitor list"));
+    return;
+  }
+  strncpy(devices[idx].name, newName, 15);
+  devices[idx].name[15] = '\0';
+  Serial.print(F("  Renamed to: ")); Serial.println(devices[idx].name);
+}
+
+// ============================================================
+//  FORCE STATUS — immediate poll of one device
+// ============================================================
+void forceStatus(uint8_t id) {
+  int idx = findDevice(id);
+  if (idx < 0) {
+    Serial.print(F("  ID ")); Serial.print(id);
+    Serial.println(F(" not in monitor list. Use 'add' first."));
+    return;
+  }
+  Serial.print(F("  Polling ")); Serial.println(devices[idx].name);
+  updateDevice(devices[idx]);
+  printDeviceCard(devices[idx]);
+}
+
+// ============================================================
+//  VALVE COMMAND HANDLER
+// ============================================================
+void valveCommand(uint8_t id, uint8_t cmd) {
+  int idx = findDevice(id);
+  if (idx < 0) {
+    Serial.print(F("  ID ")); Serial.print(id);
+    Serial.println(F(" not in monitor list"));
+    return;
+  }
+
+  MonitoredDevice &d = devices[idx];
+
+  if (!(d.cap.featureFlags & CAP_HAS_VALVE)) {
+    Serial.print(F("  ")); Serial.print(d.name);
+    Serial.println(F(" has no valve"));
+    return;
+  }
+
+  const char *cmdName = (cmd == CMD_VALVE_OPEN) ? "OPEN" : "CLOSE";
+  Serial.print(F("  Sending VALVE_")); Serial.print(cmdName);
+  Serial.print(F(" to ")); Serial.println(d.name);
+
+  uint8_t result = sendValveCmd(id, cmd);
+
+  Serial.print(F("  Result: "));
+  switch (result) {
+    case ACK_EXECUTED: Serial.println(F("executing")); break;
+    case ACK_ALREADY:  Serial.println(F("already in that state")); break;
+    case ACK_FAULT:    Serial.println(F("rejected - device FAULT")); break;
+    case ACK_LS_ERROR: Serial.println(F("rejected - LS_ERROR")); break;
+    case ACK_RECOVERY: Serial.println(F("rejected - RECOVERY in progress")); break;
+    case 0xFF:         Serial.println(F("no response")); break;
+    default:           Serial.print(F("unknown 0x")); Serial.println(result, HEX);
+  }
+}
+
+// ============================================================
+//  PRINT HELP
+// ============================================================
+void printHelp() {
+  Serial.println(F("\n+--- COMMANDS --------------------------------+"));
+  Serial.println(F("|  scan           Scan bus IDs 1-50           |"));
+  Serial.println(F("|  add <id>       Add device to monitor list  |"));
+  Serial.println(F("|  remove <id>    Remove from monitor list     |"));
+  Serial.println(F("|  name <id> <n>  Rename device               |"));
+  Serial.println(F("|  list           Show all monitored devices  |"));
+  Serial.println(F("|  open <id>      Send VALVE_OPEN             |"));
+  Serial.println(F("|  close <id>     Send VALVE_CLOSE            |"));
+  Serial.println(F("|  status <id>    Force immediate poll        |"));
+  Serial.println(F("|  help           This list                   |"));
+  Serial.println(F("+---------------------------------------------+"));
+}
+
+// ============================================================
+//  SERIAL COMMAND PARSER
+// ============================================================
+void processCommand(String &cmd) {
+  cmd.trim();
+
+  if (cmd.length() == 0) return;
+
+  // Block commands while bus is in the middle of a transaction
+  if (busBusy) {
+    Serial.println(F("  Bus busy - please wait"));
+    return;
+  }
+
+  Serial.print(F("\n> ")); Serial.println(cmd);
+
+  // -- No-argument commands ----------------------------------
+  if (cmd == "scan")  { scanBus();    return; }
+  if (cmd == "list")  { listDevices(); return; }
+  if (cmd == "help")  { printHelp();  return; }
+
+  // -- Commands with arguments -------------------------------
+  int spaceIdx = cmd.indexOf(' ');
+  if (spaceIdx < 0) {
+    Serial.println(F("  Unknown command. Type 'help'"));
+    return;
+  }
+
+  String verb = cmd.substring(0, spaceIdx);
+  String rest = cmd.substring(spaceIdx + 1);
+  rest.trim();
+
+  if (verb == "add") {
+    uint8_t id = (uint8_t)rest.toInt();
+    if (id < 1 || id > 254) { Serial.println(F("  Invalid ID (1-254)")); return; }
+    addDevice(id);
+    return;
+  }
+
+  if (verb == "remove") {
+    uint8_t id = (uint8_t)rest.toInt();
+    removeDevice(id);
+    return;
+  }
+
+  if (verb == "open") {
+    uint8_t id = (uint8_t)rest.toInt();
+    if (id < 1) { Serial.println(F("  Invalid ID")); return; }
+    valveCommand(id, CMD_VALVE_OPEN);
+    return;
+  }
+
+  if (verb == "close") {
+    uint8_t id = (uint8_t)rest.toInt();
+    if (id < 1) { Serial.println(F("  Invalid ID")); return; }
+    valveCommand(id, CMD_VALVE_CLOSE);
+    return;
+  }
+
+  if (verb == "status") {
+    uint8_t id = (uint8_t)rest.toInt();
+    if (id < 1) { Serial.println(F("  Invalid ID")); return; }
+    forceStatus(id);
+    return;
+  }
+
+  if (verb == "name") {
+    int sp2 = rest.indexOf(' ');
+    if (sp2 < 0) { Serial.println(F("  Usage: name <id> <newname>")); return; }
+    uint8_t id       = (uint8_t)rest.substring(0, sp2).toInt();
+    String  newName  = rest.substring(sp2 + 1);
+    newName.trim();
+    if (newName.length() == 0) { Serial.println(F("  Name cannot be empty")); return; }
+    renameDevice(id, newName.c_str());
+    return;
+  }
+
+  Serial.println(F("  Unknown command. Type 'help'"));
+}
+
+// ============================================================
+//  SETUP
+// ============================================================
+void setup() {
+  Serial.begin(115200);
+  rs485.begin(RS485_BAUD, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
+
+  // Clear device list
+  for (int i = 0; i < MAX_MONITORED; i++) {
+    devices[i].active = false;
+  }
+  deviceCount = 0;
+  pollIndex   = 0;
+
+  delay(500);
+
+  Serial.println(F("\n+-----------------------------------------+"));
+  Serial.println(F("|   SenseFlow RS485 Master  v1.0.0        |"));
+  Serial.println(F("|   Code: SF-MASTER-2026-1                |"));
+  Serial.println(F("+-----------------------------------------+"));
+  Serial.println(F("|  Type 'scan' to find devices            |"));
+  Serial.println(F("|  Type 'help' for all commands           |"));
+  Serial.println(F("+-----------------------------------------+\n"));
+}
+
+// ============================================================
+//  LOOP
+// ============================================================
+void loop() {
+  // Serial input
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuffer.length() > 0) {
+        processCommand(inputBuffer);
+        inputBuffer = "";
+      }
+    } else {
+      inputBuffer += c;
+    }
+  }
+
+  // Poll cycle - non-blocking
+  runPollCycle();
+}
